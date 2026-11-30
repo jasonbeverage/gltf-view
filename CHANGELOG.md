@@ -5,6 +5,9 @@ while the version is 0.x, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+- `KHR_gaussian_splatting`: point primitives with splat attributes render as Gaussian splats, sorted back
+  to front on the CPU and lit from `NORMAL` / `_AO` when present. Degree-0 colour only.
+
 ## [0.2.0] - 2026-11-10
 
 - glTF 2.1 external assets: `files`, `externalAssets` and `node.externalAsset` are resolved at load time.

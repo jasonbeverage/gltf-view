@@ -5,7 +5,7 @@ use crate::anim::{self, Pose};
 use crate::model::{AlphaMode, Model, Sampler as GltfSampler, TexSlot, Topology};
 use anyhow::{Result, anyhow};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -68,6 +68,38 @@ struct BoneVertex {
     color: [f32; 4],
 }
 
+/// Per-draw uniform of the splat shader (`SplatDraw` in splat.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SplatU {
+    model_view: [[f32; 4]; 4],
+    proj: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    /// Viewport width, height, focal length in pixels (x, y).
+    screen: [f32; 4],
+    flags: [u32; 4],
+}
+
+/// One Gaussian (`Splat` in splat.wgsl): position + opacity, covariance
+/// (xx, xy, xz) + AO, covariance (yy, yz, zz), linear colour, normal.
+type SplatRecord = [[f32; 4]; 5];
+
+/// One placed Gaussian splat primitive, with its own back-to-front order.
+struct SplatGpu {
+    /// Index into `Model::instances`.
+    instance: usize,
+    matrix: Mat4,
+    positions: Arc<Vec<[f32; 3]>>,
+    center: Vec3,
+    lit: bool,
+    uniform: wgpu::Buffer,
+    order_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    order: Vec<u32>,
+    /// The view-depth row the order was last sorted for.
+    sorted_for: Option<[f32; 4]>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
     topology: Topology,
@@ -100,6 +132,7 @@ struct SceneGpu {
     materials: Vec<wgpu::BindGroup>,
     instances: wgpu::Buffer,
     draws: Vec<Draw>,
+    splats: Vec<SplatGpu>,
     anim_bg: wgpu::BindGroup,
     joint_buf: wgpu::Buffer,
     weight_buf: wgpu::Buffer,
@@ -175,6 +208,8 @@ pub struct Renderer {
     material_bgl: wgpu::BindGroupLayout,
     anim_bgl: wgpu::BindGroupLayout,
     bone_pipeline: wgpu::RenderPipeline,
+    splat_pipeline: wgpu::RenderPipeline,
+    splat_bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     zeros: wgpu::Buffer,
@@ -332,6 +367,51 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let splat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("splat"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("splat.wgsl").into()),
+        });
+        let splat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("splat"),
+            entries: &[uniform_entry(0), storage(1), storage(2)],
+        });
+        let splat_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("splat"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&splat_bgl)],
+            immediate_size: 0,
+        });
+        let splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("splat"),
+            layout: Some(&splat_layout),
+            vertex: wgpu::VertexState {
+                module: &splat_shader,
+                entry_point: Some("vs_splat"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            // Tested against opaque geometry, never written: splats blend in sorted order.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &splat_shader,
+                entry_point: Some("fs_splat"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
             size: std::mem::size_of::<CameraU>() as u64,
@@ -408,6 +488,8 @@ impl Renderer {
             material_bgl,
             anim_bgl,
             bone_pipeline,
+            splat_pipeline,
+            splat_bgl,
             layout,
             pipelines: HashMap::new(),
             zeros,
@@ -547,6 +629,10 @@ impl Renderer {
             .iter()
             .zip(&infos)
             .map(|(p, info)| {
+                if p.splat.is_some() {
+                    // Drawn by the splat pipeline from a storage buffer.
+                    return PrimGpu { vertex: Default::default(), index: None, count: 0, info: *info };
+                }
                 let opt2 = |v: &Option<Vec<[f32; 2]>>| v.as_ref().filter(|v| v.len() == p.positions.len()).map(|v| vb("uv", bytemuck::cast_slice(v)));
                 let opt3 = |v: &Option<Vec<[f32; 3]>>| v.as_ref().filter(|v| v.len() == p.positions.len()).map(|v| vb("v3", bytemuck::cast_slice(v)));
                 let opt4 = |v: &Option<Vec<[f32; 4]>>| v.as_ref().filter(|v| v.len() == p.positions.len()).map(|v| vb("v4", bytemuck::cast_slice(v)));
@@ -662,6 +748,8 @@ impl Renderer {
         }
         let mut slots: Vec<usize> = Vec::with_capacity(model.instances.len());
         let mut draws = Vec::new();
+        // (primitive, model instance) of every placed splat primitive.
+        let mut splat_jobs: Vec<(usize, usize)> = Vec::new();
         for (mesh, groups) in per_mesh.iter().enumerate() {
             for (neg, group) in groups.iter().enumerate() {
                 if group.is_empty() {
@@ -673,6 +761,10 @@ impl Renderer {
                 let first = model.instances[group[0]].matrix;
                 for pi in model.mesh_prims[mesh].clone() {
                     let p = &model.primitives[pi];
+                    if p.splat.is_some() {
+                        splat_jobs.extend(group.iter().map(|&ii| (pi, ii)));
+                        continue;
+                    }
                     if prims[pi].vertex[0].is_none() || prims[pi].count == 0 {
                         continue;
                     }
@@ -760,6 +852,62 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 5, resource: skin_weight_buf.as_entire_binding() },
             ],
         });
+        // Splats: one data buffer per primitive, one order buffer per placement.
+        let mut splat_data: HashMap<usize, (wgpu::Buffer, Arc<Vec<[f32; 3]>>)> = HashMap::new();
+        let mut splats = Vec::with_capacity(splat_jobs.len());
+        for (pi, ii) in splat_jobs {
+            let p = &model.primitives[pi];
+            let Some(sd) = &p.splat else { continue };
+            let n = p.positions.len();
+            if n == 0 {
+                continue;
+            }
+            let (data, positions) = splat_data
+                .entry(pi)
+                .or_insert_with(|| {
+                    let records = splat_records(p, sd);
+                    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("splats"),
+                        contents: bytemuck::cast_slice(&records),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    (buf, Arc::new(p.positions.clone()))
+                })
+                .clone();
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("splat draw"),
+                size: std::mem::size_of::<SplatU>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let order_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("splat order"),
+                size: (n * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("splat"),
+                layout: &self.splat_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: data.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: order_buf.as_entire_binding() },
+                ],
+            });
+            splats.push(SplatGpu {
+                instance: ii,
+                matrix: model.instances[ii].matrix,
+                positions,
+                center: (p.min + p.max) * 0.5,
+                lit: p.normals.as_ref().is_some_and(|v| v.len() == n) && std::env::var_os("GLTF_VIEW_SPLAT_UNLIT").is_none(),
+                uniform,
+                order_buf,
+                bind_group,
+                order: Vec::new(),
+                sorted_for: None,
+            });
+        }
         let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
             size: (slots.len().max(1) * std::mem::size_of::<InstanceU>()) as u64,
@@ -774,6 +922,7 @@ impl Renderer {
             materials,
             instances,
             draws,
+            splats,
             anim_bg,
             joint_buf,
             weight_buf,
@@ -826,6 +975,11 @@ impl Renderer {
             .collect();
         if !data.is_empty() {
             self.queue.write_buffer(&scene.instances, 0, bytemuck::cast_slice(&data));
+        }
+
+        for s in &mut scene.splats {
+            let inst = &model.instances[s.instance];
+            s.matrix = pose.world.get(inst.node).copied().unwrap_or_default() * inst.local;
         }
 
         if scene.joint_count > 0 {
@@ -1084,6 +1238,31 @@ impl Renderer {
                 let db = (b.center - eye).length_squared();
                 db.total_cmp(&da)
             });
+
+            // Splats: far objects first, and within each object far Gaussians first.
+            scene.splats.sort_by(|a, b| {
+                let da = (a.matrix.transform_point3(a.center) - eye).length_squared();
+                let db = (b.matrix.transform_point3(b.center) - eye).length_squared();
+                db.total_cmp(&da)
+            });
+            let focal = 0.5 * height as f32 / (22.5f32.to_radians()).tan();
+            for s in &mut scene.splats {
+                let model_view = view * s.matrix;
+                let su = SplatU {
+                    model_view: model_view.to_cols_array_2d(),
+                    proj: proj.to_cols_array_2d(),
+                    model: s.matrix.to_cols_array_2d(),
+                    screen: [width as f32, height as f32, focal, focal],
+                    flags: [s.lit as u32, 0, 0, 0],
+                };
+                self.queue.write_buffer(&s.uniform, 0, bytemuck::bytes_of(&su));
+                let row = model_view.row(2).to_array();
+                if s.sorted_for != Some(row) {
+                    s.sorted_for = Some(row);
+                    sort_back_to_front(&s.positions, row, &mut s.order);
+                    self.queue.write_buffer(&s.order_buf, 0, bytemuck::cast_slice(&s.order));
+                }
+            }
         }
 
         let t = self.targets.as_ref().unwrap();
@@ -1135,6 +1314,13 @@ impl Renderer {
                         None => pass.draw(0..p.count, d.instances.clone()),
                     }
                 }
+                if !scene.splats.is_empty() {
+                    pass.set_pipeline(&self.splat_pipeline);
+                    for s in &scene.splats {
+                        pass.set_bind_group(1, &s.bind_group, &[]);
+                        pass.draw(0..4, 0..s.positions.len() as u32);
+                    }
+                }
                 if let Some((bones, count)) = &scene.bones {
                     pass.set_pipeline(&self.bone_pipeline);
                     pass.set_vertex_buffer(0, bones.slice(..));
@@ -1166,6 +1352,61 @@ impl Renderer {
         }
         t.readback.unmap();
         (width, height, out)
+    }
+}
+
+/// Packs a splat primitive for the GPU, turning each rotation and scale into
+/// a 3D covariance (R S S^T R^T).
+fn splat_records(p: &crate::model::Primitive, s: &crate::model::SplatData) -> Vec<SplatRecord> {
+    (0..p.positions.len())
+        .map(|i| {
+            let pos = p.positions[i];
+            let q = Quat::from_array(s.rotations[i]);
+            let q = if q.length_squared() > 1e-12 { q.normalize() } else { Quat::IDENTITY };
+            let m = Mat3::from_quat(q) * Mat3::from_diagonal(Vec3::from(s.scales[i]).abs());
+            let c = m * m.transpose();
+            let n = p.normals.as_ref().and_then(|n| n.get(i)).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let col = s.colors[i];
+            [
+                [pos[0], pos[1], pos[2], s.opacities[i].clamp(0.0, 1.0)],
+                [c.x_axis.x, c.x_axis.y, c.x_axis.z, s.ao.as_ref().map_or(1.0, |a| a[i])],
+                [c.y_axis.y, c.y_axis.z, c.z_axis.z, 0.0],
+                [col[0], col[1], col[2], 0.0],
+                [n[0], n[1], n[2], 0.0],
+            ]
+        })
+        .collect()
+}
+
+/// Fills `order` with the indices of `positions` sorted far to near along the
+/// view axis, where `row` is the Z row of the model-view matrix (view Z grows
+/// towards the camera). A 16-bit counting sort: one pass, no comparisons.
+fn sort_back_to_front(positions: &[[f32; 3]], row: [f32; 4], order: &mut Vec<u32>) {
+    const BUCKETS: usize = 1 << 16;
+    let depth: Vec<f32> = positions.iter().map(|p| row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3]).collect();
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for &z in &depth {
+        if z.is_finite() {
+            lo = lo.min(z);
+            hi = hi.max(z);
+        }
+    }
+    let scale = if hi > lo { (BUCKETS - 1) as f32 / (hi - lo) } else { 0.0 };
+    // Non-finite depths saturate to the first or last bucket.
+    let keys: Vec<u16> = depth.iter().map(|&z| ((z - lo) * scale) as u16).collect();
+    let mut starts = vec![0u32; BUCKETS + 1];
+    for &k in &keys {
+        starts[k as usize + 1] += 1;
+    }
+    for i in 0..BUCKETS {
+        starts[i + 1] += starts[i];
+    }
+    order.clear();
+    order.resize(positions.len(), 0);
+    for (i, &k) in keys.iter().enumerate() {
+        let slot = &mut starts[k as usize];
+        order[*slot as usize] = i as u32;
+        *slot += 1;
     }
 }
 

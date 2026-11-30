@@ -49,6 +49,7 @@ installs by default. It runs natively on Wayland (Hyprland) and X11.
 | `KHR_materials_emissive_strength`, `KHR_materials_unlit` | rendered |
 | `KHR_materials_pbrSpecularGlossiness` | approximated |
 | `EXT_mesh_gpu_instancing` | rendered (instanced draws) |
+| `KHR_gaussian_splatting` | rendered (degree-0 colour, see below) |
 | everything else | shown in the property panel |
 
 ## glTF 2.1 external assets
@@ -62,6 +63,18 @@ decoded once. The inspector lists `External Assets` and `Files`, and a node link
 Not supported yet: external files embedded through a `bufferView` or data URI, `aliases`, and skins or
 animations inside placed files (they render static). Missing files and reference cycles show as warnings.
 A node whose file fails to load renders its own `mesh`, if it has one.
+
+## Gaussian splats
+
+`POINTS` primitives with `KHR_gaussian_splatting` attributes (`ROTATION`, `SCALE`, `OPACITY`,
+`SH_DEGREE_0_COEF_0`) are drawn as Gaussian splats: each one is projected to a screen ellipse and blended
+back to front, after the opaque meshes and tested against their depth. The order is a CPU counting sort per
+placed primitive that reruns only when the view changes. If the primitive also has `NORMAL` (and optionally
+`_AO`), the splats are lit by the viewer's lights; `GLTF_VIEW_SPLAT_UNLIT=1` shows the stored colour instead.
+
+Limits: only degree-0 spherical harmonics are used (no view-dependent colour), blending is done in linear
+space, splats are ordered against transparent meshes and each other per object only, and compressed splats
+(SPZ) are not supported.
 
 ## Animation and skeletons
 
