@@ -36,7 +36,31 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "KHR_materials_unlit",
     "KHR_materials_pbrSpecularGlossiness",
     "EXT_mesh_gpu_instancing",
+    "KHR_gaussian_splatting",
 ];
+
+/// Zeroth-order spherical harmonic basis constant: colour = 0.5 + SH_C0 * coefficient.
+const SH_C0: f32 = 0.282_094_8;
+
+/// Per-point Gaussian data of a `KHR_gaussian_splatting` primitive. The
+/// positions (and normals, if any) stay in the primitive's usual fields.
+pub struct SplatData {
+    /// Unit quaternions, xyzw.
+    pub rotations: Vec<[f32; 4]>,
+    /// Linear standard deviations along the local axes.
+    pub scales: Vec<[f32; 3]>,
+    /// 0..1.
+    pub opacities: Vec<f32>,
+    /// Linear RGB (degree 0 only; higher SH degrees are not used).
+    pub colors: Vec<[f32; 3]>,
+    /// Ambient visibility 0..1 (`_AO`), if the file has it.
+    pub ao: Option<Vec<f32>>,
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Topology {
@@ -63,6 +87,9 @@ pub struct Primitive {
     pub min: Vec3,
     pub max: Vec3,
     pub draco: bool,
+    /// Gaussian splat attributes; freed by `strip` like the vertex data.
+    pub splat: Option<SplatData>,
+    pub is_splat: bool,
     // Counts survive `strip`, which frees the vertex data after GPU upload.
     pub vertex_count: usize,
     pub index_count: Option<usize>,
@@ -92,11 +119,17 @@ impl Primitive {
             (self.colors.is_some(), "COLOR_0"),
             (self.joints.is_some(), "JOINTS_0"),
             (self.weights.is_some(), "WEIGHTS_0"),
+            (self.splat.is_some(), "KHR_gaussian_splatting:ROTATION"),
+            (self.splat.is_some(), "KHR_gaussian_splatting:SCALE"),
+            (self.splat.is_some(), "KHR_gaussian_splatting:OPACITY"),
+            (self.splat.is_some(), "KHR_gaussian_splatting:SH_DEGREE_0_COEF_0"),
+            (self.splat.as_ref().is_some_and(|s| s.ao.is_some()), "_AO"),
         ]
         .into_iter()
         .filter_map(|(has, name)| has.then_some(name))
         .collect();
         self.target_count = self.targets.len();
+        self.is_splat = self.splat.is_some();
     }
 
     /// Frees the CPU vertex data once it lives on the GPU.
@@ -111,6 +144,7 @@ impl Primitive {
         self.weights = None;
         self.targets = Vec::new();
         self.indices = None;
+        self.splat = None;
     }
 }
 
@@ -855,6 +889,9 @@ impl Model {
             prim.joints = get("JOINTS_0").map(|a| self.read_f32(a, 4, 0.0).map(to_joints)).transpose()?;
             prim.weights = get("WEIGHTS_0").map(|a| self.read_f32(a, 4, 0.0).map(chunk)).transpose()?;
             prim.indices = uget(p, "indices").map(|a| self.read_indices(a)).transpose()?;
+            if mode == 0 && get("KHR_gaussian_splatting:ROTATION").is_some() {
+                prim.splat = Some(self.decode_splat(p, &attrs, &prim)?);
+            }
         }
         for t in arr(p, "targets") {
             let read3 = |name: &str| uget(t, name).map(|a| self.read_f32(a, 3, 0.0).map(chunk)).transpose();
@@ -918,6 +955,30 @@ impl Model {
         prim.max = mx;
         prim.finish();
         Ok(prim)
+    }
+
+    /// Reads the `KHR_gaussian_splatting` attributes of a POINTS primitive whose
+    /// positions (and COLOR_0) are already decoded into `prim`.
+    fn decode_splat(&self, p: &Value, attrs: &Value, prim: &Primitive) -> Result<SplatData> {
+        let n = prim.positions.len();
+        let get = |name: &str| uget(attrs, &format!("KHR_gaussian_splatting:{name}"));
+        let need = |name: &str| get(name).ok_or_else(|| anyhow!("splat: no {name} attribute"));
+        let rotations: Vec<[f32; 4]> = chunk(self.read_f32(need("ROTATION")?, 4, 0.0)?);
+        let scales: Vec<[f32; 3]> = chunk(self.read_f32(need("SCALE")?, 3, 0.0)?);
+        let opacities = self.read_f32(need("OPACITY")?, 1, 1.0)?;
+        // Colours are display-referred unless the extension says they are linear.
+        let linear = ext(p, "KHR_gaussian_splatting").and_then(|e| e.get("colorSpace")).and_then(Value::as_str).is_some_and(|c| c.starts_with("lin_"));
+        let decode = |c: f32| if linear { c.max(0.0) } else { srgb_to_linear(c) };
+        let colors: Vec<[f32; 3]> = match (get("SH_DEGREE_0_COEF_0"), &prim.colors) {
+            (Some(sh), _) => chunk::<3>(self.read_f32(sh, 3, 0.0)?).into_iter().map(|c| c.map(|x| decode(0.5 + SH_C0 * x))).collect(),
+            (None, Some(c)) => c.iter().map(|c| [decode(c[0]), decode(c[1]), decode(c[2])]).collect(),
+            (None, None) => vec![[0.5; 3]; n],
+        };
+        let ao = uget(attrs, "_AO").map(|a| self.read_f32(a, 1, 1.0)).transpose()?;
+        if rotations.len() != n || scales.len() != n || opacities.len() != n || colors.len() != n || ao.as_ref().is_some_and(|a| a.len() != n) {
+            bail!("splat: attribute counts differ from POSITION ({n})");
+        }
+        Ok(SplatData { rotations, scales, opacities, colors, ao })
     }
 
     fn decode_draco(&self, draco: &Value, attrs: &Value, prim: &mut Primitive) -> Result<()> {
@@ -992,6 +1053,8 @@ fn empty_primitive(index_in_mesh: usize, p: &Value) -> Primitive {
         min: Vec3::ZERO,
         max: Vec3::ZERO,
         draco: false,
+        splat: None,
+        is_splat: false,
         vertex_count: 0,
         index_count: None,
         attributes: Vec::new(),
@@ -1045,6 +1108,7 @@ impl Model {
                     + p.indices.as_ref().map_or(0, |v| v.len() * 4)
                     + p.joints.as_ref().map_or(0, |v| v.len() * 16)
                     + p.weights.as_ref().map_or(0, |v| v.len() * 16)
+                    + p.splat.as_ref().map_or(0, |s| s.rotations.len() * 44 + s.ao.as_ref().map_or(0, |a| a.len() * 4))
                     + p.targets
                         .iter()
                         .map(|t| t.positions.as_ref().map_or(0, |v| v.len() * 12) + t.normals.as_ref().map_or(0, |v| v.len() * 12))
