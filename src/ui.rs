@@ -1,6 +1,7 @@
 use crate::gpu::{Cmd, Event, Gpu};
 use crate::model::{self, Model, arr};
 use crate::render::Camera;
+use crate::update::{self, Downloaded, Release, Then};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -40,6 +41,7 @@ const LINK: u32 = 0x6cb0ff;
 const WARN: u32 = 0xe0a84c;
 const SELECTED: u32 = 0x2f4a6b;
 const HOVER: u32 = 0x2c2e33;
+const BANNER: u32 = 0x1e2c3d;
 
 // -------------------------------------------------------------------- outline
 
@@ -197,6 +199,25 @@ struct Drag {
     pan: bool,
 }
 
+/// What the update banner shows. Everything but `Idle` is a banner.
+enum UpdateState {
+    Idle,
+    /// A check the user asked for is running.
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading { release: Release, when: When, progress: f32 },
+    /// Downloaded; the setup program runs when gltf-view exits.
+    Scheduled { release: Release, setup: Downloaded },
+    Failed(String),
+}
+
+#[derive(Clone, Copy)]
+enum When {
+    Now,
+    OnExit,
+}
+
 pub struct Viewer {
     gpu: Gpu,
     /// GPU name once the render thread is up, or its init error.
@@ -228,6 +249,7 @@ pub struct Viewer {
     anim_menu: bool,
     scrubbing: bool,
     timeline: Rc<Cell<Bounds<Pixels>>>,
+    update_state: UpdateState,
 }
 
 impl Viewer {
@@ -268,7 +290,11 @@ impl Viewer {
             anim_menu: false,
             scrubbing: false,
             timeline: Rc::new(Cell::new(Bounds::default())),
+            update_state: UpdateState::Idle,
         };
+        // The viewer is released when its window closes, which ends the app.
+        cx.on_release(|this, _| this.install_on_exit()).detach();
+        v.check_for_updates(false, cx);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = events.next().await {
                 if this.update_in(cx, |this, window, cx| this.on_gpu_event(ev, window, cx)).is_err() {
@@ -662,6 +688,189 @@ impl Viewer {
         self.frame_in_flight = true;
         self.requested_size = size;
         self.dirty = false;
+    }
+
+    // ------------------------------------------------------------------ updates
+
+    /// A download is running or an install is scheduled; checks leave the banner alone.
+    fn update_in_progress(&self) -> bool {
+        matches!(self.update_state, UpdateState::Downloading { .. } | UpdateState::Scheduled { .. })
+    }
+
+    /// Asks GitHub for a newer release. The startup check (`user == false`) only shows a
+    /// banner when there is one.
+    fn check_for_updates(&mut self, user: bool, cx: &mut Context<Self>) {
+        if self.update_in_progress() {
+            return;
+        }
+        if user {
+            self.update_state = UpdateState::Checking;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async { update::check() }).await;
+            let up_to_date = this
+                .update(cx, |this, cx| {
+                    if this.update_in_progress() {
+                        return false;
+                    }
+                    this.update_state = match result {
+                        Ok(Some(release)) => UpdateState::Available(release),
+                        Ok(None) if user => UpdateState::UpToDate,
+                        Err(e) if user => UpdateState::Failed(format!("Update check failed: {e:#}")),
+                        _ => return false,
+                    };
+                    cx.notify();
+                    matches!(this.update_state, UpdateState::UpToDate)
+                })
+                .unwrap_or(false);
+            if up_to_date {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                this.update(cx, |this, cx| {
+                    if matches!(this.update_state, UpdateState::UpToDate) {
+                        this.update_state = UpdateState::Idle;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Downloads the offered release's setup program, then installs it now or on exit.
+    fn start_update(&mut self, when: When, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = &self.update_state else { return };
+        let Some(setup) = release.setup.clone() else { return };
+        let release = release.clone();
+        self.update_state = UpdateState::Downloading { release: release.clone(), when, progress: 0.0 };
+        cx.notify();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let download = cx.background_spawn(async move {
+            setup.download(|p| {
+                tx.unbounded_send(p).ok();
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            // The channel closes when the download finishes.
+            while let Some(p) = rx.next().await {
+                this.update(cx, |this, cx| {
+                    if let UpdateState::Downloading { progress, .. } = &mut this.update_state {
+                        *progress = p;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            let result = download.await;
+            this.update(cx, |this, cx| match (result, when) {
+                (Ok(setup), When::Now) => this.install_now(setup, cx),
+                (Ok(setup), When::OnExit) => {
+                    this.update_state = UpdateState::Scheduled { release, setup };
+                    cx.notify();
+                }
+                (Err(e), _) => {
+                    this.update_state = UpdateState::Failed(format!("Update failed: {e:#}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the setup program, which reopens gltf-view on the current file, and quits.
+    fn install_now(&mut self, setup: Downloaded, cx: &mut Context<Self>) {
+        let open = self.loading.clone().or_else(|| self.model.as_ref().map(|m| m.path.clone()));
+        match setup.run(Then::Relaunch { open }) {
+            Ok(()) => {
+                // Not `Scheduled` any more, so exiting doesn't run it a second time.
+                self.update_state = UpdateState::Idle;
+                cx.quit();
+            }
+            Err(e) => {
+                self.update_state = UpdateState::Failed(format!("Update failed: {e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn install_on_exit(&mut self) {
+        if let UpdateState::Scheduled { setup, .. } = &self.update_state {
+            // Nowhere left to report a failure; the next start offers the update again.
+            setup.run(Then::Exit).ok();
+        }
+    }
+
+    fn render_update_banner(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let current = crate::VERSION;
+        let mut buttons = Vec::new();
+        let message = match &self.update_state {
+            UpdateState::Idle => return None,
+            UpdateState::Checking => "Checking for updates…".to_owned(),
+            UpdateState::UpToDate => format!("gltf-view {current} is the latest version."),
+            UpdateState::Available(release) => {
+                let page = release.page.clone();
+                if release.setup.is_some() {
+                    buttons.push(primary_button("update-now", "Update now").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.start_update(When::Now, cx)),
+                    ));
+                    buttons.push(button("update-on-exit", "Update on restart").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.start_update(When::OnExit, cx)),
+                    ));
+                    buttons.push(button("update-notes", "What's new").on_click(move |_, _, cx| cx.open_url(&page)));
+                } else {
+                    buttons.push(primary_button("update-download", "Download").on_click(move |_, _, cx| cx.open_url(&page)));
+                }
+                format!("gltf-view {} is available. You have {current}.", release.version)
+            }
+            UpdateState::Downloading { release, when, progress } => {
+                let percent = (progress * 100.0) as u32;
+                match when {
+                    When::Now => format!("Downloading gltf-view {} ({percent}%). gltf-view restarts when it's done.", release.version),
+                    When::OnExit => {
+                        format!("Downloading gltf-view {} ({percent}%). It installs when you close gltf-view after this.", release.version)
+                    }
+                }
+            }
+            UpdateState::Scheduled { release, .. } => {
+                buttons.push(primary_button("update-restart", "Restart now").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let UpdateState::Scheduled { setup, .. } = &this.update_state {
+                        this.install_now(setup.clone(), cx);
+                    }
+                })));
+                buttons.push(button("update-cancel", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let UpdateState::Scheduled { release, .. } = &this.update_state {
+                        this.update_state = UpdateState::Available(release.clone());
+                        cx.notify();
+                    }
+                })));
+                format!("gltf-view {} will be installed when you close gltf-view.", release.version)
+            }
+            UpdateState::Failed(e) => e.clone(),
+        };
+        let dismiss = !self.update_in_progress();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h(px(34.))
+                .flex_shrink_0()
+                .bg(rgb(BANNER))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(message))
+                .children(buttons)
+                .child(div().flex_1())
+                .children(dismiss.then(|| {
+                    button("update-dismiss", "×").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.update_state = UpdateState::Idle;
+                        cx.notify();
+                    }))
+                })),
+        )
     }
 }
 
@@ -1098,7 +1307,7 @@ impl Render for Viewer {
             _ => "No file".into(),
         };
         let gpu: SharedString = match &self.gpu_status {
-            Some(Ok(name)) => format!("v{} · {name}", crate::VERSION).into(),
+            Some(Ok(name)) => name.clone().into(),
             Some(Err(e)) => format!("GPU error: {e}").into(),
             None => "starting GPU…".into(),
         };
@@ -1143,7 +1352,23 @@ impl Render for Viewer {
                     }),
                 )
             }))
-            .child(div().text_color(rgb(DIM)).text_size(px(11.)).child(gpu));
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .text_color(rgb(DIM))
+                    .text_size(px(11.))
+                    .child(
+                        div()
+                            .id("version")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(LINK)))
+                            .child(format!("v{}", crate::VERSION))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(true, cx))),
+                    )
+                    .child("·")
+                    .child(gpu),
+            );
 
         let body = div()
             .flex()
@@ -1178,20 +1403,30 @@ impl Render for Viewer {
             .text_color(rgb(TEXT))
             .text_size(px(12.))
             .child(toolbar)
+            .children(self.render_update_banner(cx))
             .child(body)
     }
 }
 
 fn button(id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    styled_button(id, label, BORDER, 0x2b2d31, 0x363940)
+}
+
+/// The one action a banner suggests.
+fn primary_button(id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    styled_button(id, label, 0x3d6fa6, 0x2f5d8f, 0x386ca3)
+}
+
+fn styled_button(id: &'static str, label: impl Into<SharedString>, border: u32, bg: u32, hover: u32) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px_2()
         .py(px(3.))
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(0x2b2d31))
-        .hover(|s| s.bg(rgb(0x363940)))
+        .border_color(rgb(border))
+        .bg(rgb(bg))
+        .hover(move |s| s.bg(rgb(hover)))
         .cursor_pointer()
         .child(label.into())
 }

@@ -7,6 +7,8 @@ while the version is 0.x, minor versions may include breaking changes.
 
 - `KHR_gaussian_splatting`: point primitives with splat attributes render as Gaussian splats, sorted back
   to front on the CPU and lit from `NORMAL` / `_AO` when present. Degree-0 colour only.
+- Update check: gltf-view looks for a newer GitHub release at startup (or when you click the version number).
+  Windows installs made with the setup program can update in place, right away or when gltf-view closes.
 
 ## [0.2.0] - 2026-11-10
 
