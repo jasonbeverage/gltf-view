@@ -17,6 +17,13 @@ Downloads are on the [releases page](https://github.com/jasonbeverage/gltf-view/
 (or for all users), and has options to add `gltf-view` to the PATH and to open .gltf/.glb files on double-click.
 A portable `gltf-view-windows-x64.zip` is there too.
 
+### Updates
+
+gltf-view checks GitHub for a newer release when it starts. Click the version number in the toolbar to check
+again. When the setup program installed gltf-view on Windows, the banner offers **Update now**, which installs the
+update and reopens your file, and **Update on restart**, which installs it when you close gltf-view. Other copies
+(the portable zip, Linux, builds from source) get a link to the release page.
+
 **Linux (x86_64, any distro):** installs to `~/.local` and makes gltf-view the default for .gltf/.glb files.
 
 ```sh

@@ -55,6 +55,8 @@ Name: "{autodesktop}\gltf-view"; Filename: "{app}\gltf-view.exe"; Tasks: desktop
 ; The app registers itself for the user who ran the installer (not the elevated admin).
 Filename: "{app}\gltf-view.exe"; Parameters: "--register"; Flags: runasoriginaluser waituntilterminated; Tasks: associate
 Filename: "{app}\gltf-view.exe"; Description: "{cm:LaunchProgram,gltf-view}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; "Update now" in gltf-view runs setup silently with /RELAUNCH and /OPEN=<the file it had open>.
+Filename: "{app}\gltf-view.exe"; Parameters: "{code:RelaunchParams}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [UninstallRun]
 Filename: "{app}\gltf-view.exe"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "Unassociate"
@@ -98,6 +100,21 @@ begin
   if (Length(Padded) > 0) and (Padded[1] = ';') then Delete(Padded, 1, 1);
   if (Length(Padded) > 0) and (Padded[Length(Padded)] = ';') then Delete(Padded, Length(Padded), 1);
   RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Padded);
+end;
+
+function RelaunchRequested: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/RELAUNCH') = 0 then Result := True;
+end;
+
+function RelaunchParams(Param: String): String;
+begin
+  Result := ExpandConstant('{param:OPEN|}');
+  if Result <> '' then Result := AddQuotes(Result);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
