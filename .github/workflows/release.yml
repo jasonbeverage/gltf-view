@@ -37,6 +37,7 @@ jobs:
   windows:
     needs: version
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -84,6 +85,17 @@ jobs:
           if (-not (Test-Path "$dir\gltf-view.exe")) { throw "gltf-view.exe was not installed to $dir" }
           $path = (Get-ItemProperty HKCU:\Environment).Path
           if ($path -notlike "*$dir*") { throw "install dir missing from user PATH: $path" }
+          # In-app "Update now" reruns setup with /RELAUNCH /OPEN=<file>; gltf-view must start again on that file.
+          $model = "$env:RUNNER_TEMP\my model.glb"
+          # Wait for setup only: -Wait would also wait for the gltf-view it starts.
+          $setup = Start-Process dist\gltf-view-windows-x64-setup.exe -ArgumentList '/SILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', '/NORESTART', '/RELAUNCH', "`"/OPEN=$model`"" -PassThru
+          $setup.WaitForExit()
+          $app = $null
+          for ($i = 0; $i -lt 40 -and -not $app; $i++) { Start-Sleep -Milliseconds 250; $app = Get-CimInstance Win32_Process -Filter "Name='gltf-view.exe'" }
+          if (-not $app) { throw "setup /RELAUNCH did not start gltf-view" }
+          Write-Output $app.CommandLine
+          if ($app.CommandLine -notlike "*`"$model`"") { throw "gltf-view did not get /OPEN's file: $($app.CommandLine)" }
+          Stop-Process -Id $app.ProcessId -Force
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
           # The uninstaller relaunches itself from a temp copy; wait for it to finish.
           function Done { -not (Test-Path "$dir\gltf-view.exe") -and ((Get-ItemProperty HKCU:\Environment).Path -notlike "*$dir*") }

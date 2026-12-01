@@ -25,6 +25,9 @@ rayon = "1"
 anyhow = "1"
 futures = "0.3"
 bcdec_rs = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+semver = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # gpui's HTTP client pulls in xattr 0.2, which uses libc::ENOATTR; libc 0.2.190 removed it on Linux.

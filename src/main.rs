@@ -6,6 +6,7 @@ mod gpu;
 mod model;
 mod render;
 mod ui;
+mod update;
 
 use gpui::{App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use std::path::PathBuf;
@@ -38,7 +39,8 @@ fn main() -> anyhow::Result<()> {
         Some("--render") if args.len() >= 3 => return headless(&args[1], &args[2], &args[3..]),
         _ => {}
     }
-    let file = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    // Absolute, so an update can reopen it from the install folder.
+    let file = args.into_iter().find(|a| !a.starts_with("--")).map(|a| std::path::absolute(&a).unwrap_or_else(|_| PathBuf::from(a)));
 
     // Start the render thread (and GPU init) before the window exists.
     let (gpu, events) = gpu::spawn();
