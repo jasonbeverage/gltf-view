@@ -10,6 +10,7 @@
 #endif
 
 [Setup]
+; src/update.rs finds installs by this AppId's uninstall key; change both together.
 AppId={{6F1D2C3B-8E4A-4F5B-9C7D-2A1B3C4D5E6F}
 AppName=gltf-view
 AppVersion={#AppVersion}
