@@ -5,6 +5,8 @@ while the version is 0.x, minor versions may include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
 - Debug views: a View menu in the viewport shows base color, alpha, metallic, roughness, occlusion, emissive,
   normals, tangents, UVs or vertex colors instead of the lit model, plus every texture a material names in
   `extras.sensorTextures`. `--render` takes `--view NAME` for the same views.
