@@ -94,14 +94,37 @@ Clicking an animation in the outline also plays it, and its inspector lists ever
 Limits: only the first joint/weight set (`JOINTS_0`/`WEIGHTS_0`) is used, morph targets deform positions and
 normals (not tangents), and `KHR_animation_pointer` channels are listed but not played.
 
+## Debug views
+
+The **View** menu at the top right of the viewport replaces the lit model with one input of its materials:
+base color, alpha, metallic, roughness, occlusion, emissive, the shading normal (with the normal map), the
+geometry normal, the normal texture, tangent, bitangent, UV 0, UV 1 or vertex color. Normals and tangents
+are shown in world space, mapped from -1..1 to 0..1.
+
+It also lists every texture named in a material's `extras.sensorTextures`, whatever the names are:
+
+```json
+"extras": { "sensorTextures": { "emat2": { "index": 2 }, "emat3": { "index": 3 } } }
+```
+
+Each entry is a texture reference like `normalTexture` (`index`, `texCoord`, `KHR_texture_transform`).
+Materials without the selected texture show a grey checkerboard.
+
+Data (metallic, roughness, occlusion, alpha, normals, UVs, sensor textures) is shown as stored: a texel of
+128 is displayed as 128. Colors (base color, emissive, vertex color) are shown as colors. Lines, points and
+Gaussian splats keep their normal look in every view.
+
 ## Usage
 
 ```
 gltf-view [FILE]
 gltf-view --register          # Windows: make gltf-view the default for .gltf/.glb
 gltf-view --unregister
-gltf-view --render IN OUT.png [--anim N] [--time SECONDS] [--bones]   # headless render + timings
+gltf-view --render IN OUT.png [--anim N] [--time SECONDS] [--bones] [--view NAME]   # headless render + timings
 ```
+
+`--view` takes a debug view name in any case with `-` for spaces (`base-color`, `geometry-normal`, `uv-0`)
+or a sensor texture name (`emat2`). View names are matched first.
 
 Open files with **Ctrl+O**, drag-and-drop, or the command line.
 Left-drag orbits, right/middle/shift-drag pans, the wheel zooms, **F** or double-click frames the model.

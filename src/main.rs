@@ -17,8 +17,9 @@ const USAGE: &str = "gltf-view [FILE]\n\
     \x20 --version             print the version\n\
     \x20 --register            associate .gltf/.glb with gltf-view (Windows)\n\
     \x20 --unregister          remove the association\n\
-    \x20 --render IN OUT.png [--anim N] [--time SECONDS] [--bones]\n\
-    \x20                       render IN headlessly and print timings";
+    \x20 --render IN OUT.png [--anim N] [--time SECONDS] [--bones] [--view NAME]\n\
+    \x20                       render IN headlessly and print timings; NAME is a debug\n\
+    \x20                       view (base-color, normal, uv-0, …) or a sensor texture name";
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -111,13 +112,20 @@ fn headless(input: &str, output: &str, opts: &[String]) -> anyhow::Result<()> {
     if !model.skins.is_empty() {
         println!("skins: {}", model.skins.iter().map(|s| format!("{} joints", s.joints.len())).collect::<Vec<_>>().join(", "));
     }
+    if !model.sensor_names.is_empty() {
+        println!("sensor textures: {}", model.sensor_names.join(", "));
+    }
+    let view = match opts.iter().position(|o| o == "--view").and_then(|i| opts.get(i + 1)) {
+        Some(name) => render::View::parse(name, &model.sensor_names).ok_or_else(|| anyhow::anyhow!("unknown view {name:?}"))?,
+        None => render::View::Lit,
+    };
     let model = std::sync::Arc::new(model);
     renderer.attach_model(model.clone());
     let cam = render::Camera::frame(model.min, model.max);
-    renderer.render(&cam, 1024, 768, anim, bones);
+    renderer.render(&cam, 1024, 768, anim, bones, view);
     // Time the second frame with a fresh pose so pose evaluation is included.
     let t = std::time::Instant::now();
-    let (w, h, mut px) = renderer.render(&cam, 1024, 768, anim.map(|(a, t)| (a, t + 1e-4)), bones);
+    let (w, h, mut px) = renderer.render(&cam, 1024, 768, anim.map(|(a, t)| (a, t + 1e-4)), bones, view);
     println!("frame {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
     for c in px.chunks_exact_mut(4) {
         c.swap(0, 2);

@@ -2,7 +2,7 @@
 //! upload and frame readback never block the UI thread.
 
 use crate::model::Model;
-use crate::render::{Camera, Renderer};
+use crate::render::{Camera, Renderer, View};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ pub enum Cmd {
     /// Upload a decoded model, free its CPU-side copies, and send it back.
     Upload { id: u64, model: Box<Model> },
     /// `anim` is (animation index, seconds); `None` is the rest pose.
-    Frame { cam: Camera, width: u32, height: u32, anim: Option<(usize, f32)>, skeleton: bool },
+    Frame { cam: Camera, width: u32, height: u32, anim: Option<(usize, f32)>, skeleton: bool, view: View },
 }
 
 pub enum Event {
@@ -101,11 +101,11 @@ fn run(renderer: &mut Option<Renderer>, rx: &std::sync::mpsc::Receiver<Cmd>, eve
                     let upload_ms = t.elapsed().as_secs_f32() * 1000.0;
                     let _ = events.unbounded_send(Event::Uploaded { id, model, upload_ms });
                 }
-                Cmd::Frame { cam, width, height, anim, skeleton } => frame = Some((cam, width, height, anim, skeleton)),
+                Cmd::Frame { cam, width, height, anim, skeleton, view } => frame = Some((cam, width, height, anim, skeleton, view)),
             }
         }
-        if let (Some((cam, width, height, anim, skeleton)), Some(r)) = (frame, renderer.as_mut()) {
-            let (width, height, pixels) = r.render(&cam, width, height, anim, skeleton);
+        if let (Some((cam, width, height, anim, skeleton, view)), Some(r)) = (frame, renderer.as_mut()) {
+            let (width, height, pixels) = r.render(&cam, width, height, anim, skeleton, view);
             if events.unbounded_send(Event::Frame { width, height, pixels }).is_err() {
                 return;
             }
