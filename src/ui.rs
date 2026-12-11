@@ -1,6 +1,6 @@
 use crate::gpu::{Cmd, Event, Gpu};
 use crate::model::{self, Model, arr};
-use crate::render::Camera;
+use crate::render::{Camera, View};
 use crate::update::{self, Downloaded, Release, Then};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -247,6 +247,8 @@ pub struct Viewer {
     playback: Playback,
     show_bones: bool,
     anim_menu: bool,
+    view: View,
+    view_menu: bool,
     scrubbing: bool,
     timeline: Rc<Cell<Bounds<Pixels>>>,
     update_state: UpdateState,
@@ -288,6 +290,8 @@ impl Viewer {
             playback: Playback { anim: None, playing: false, base: 0.0, started: Instant::now(), speed: 1.0 },
             show_bones: false,
             anim_menu: false,
+            view: View::Lit,
+            view_menu: false,
             scrubbing: false,
             timeline: Rc::new(Cell::new(Bounds::default())),
             update_state: UpdateState::Idle,
@@ -382,6 +386,11 @@ impl Viewer {
         let first = (!model.animations.is_empty()).then_some(0);
         self.playback = Playback { anim: first, playing: first.is_some(), base: 0.0, started: Instant::now(), speed: self.playback.speed };
         self.anim_menu = false;
+        // A sensor texture view carries over when the new model has a texture of that name.
+        if let View::Sensor(k) = self.view {
+            let name = self.model.as_ref().and_then(|m| m.sensor_names.get(k));
+            self.view = name.and_then(|n| model.sensor_names.iter().position(|x| x == n)).map_or(View::Lit, View::Sensor);
+        }
         self.model = Some(model);
         self.selected = Some((Cat::Asset, 0));
         self.dirty = true;
@@ -528,6 +537,13 @@ impl Viewer {
         cx.notify();
     }
 
+    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        self.view_menu = false;
+        self.dirty = true;
+        cx.notify();
+    }
+
     fn scrub_to(&mut self, x: Pixels) {
         let b = self.timeline.get();
         let w = f32::from(b.size.width).max(1.0);
@@ -594,6 +610,9 @@ impl Viewer {
 
     fn on_viewport_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        if std::mem::take(&mut self.view_menu) {
+            cx.notify();
+        }
         if e.click_count == 2 && e.button == MouseButton::Left {
             self.frame_model(&FrameModel, window, cx);
             return;
@@ -684,7 +703,7 @@ impl Viewer {
         }
         let anim = self.playback.anim.map(|a| (a, self.playback.time()));
         let skeleton = self.show_bones && self.model.as_ref().is_some_and(|m| !m.skins.is_empty());
-        self.gpu.send(Cmd::Frame { cam: self.camera, width: size.0, height: size.1, anim, skeleton });
+        self.gpu.send(Cmd::Frame { cam: self.camera, width: size.0, height: size.1, anim, skeleton, view: self.view });
         self.frame_in_flight = true;
         self.requested_size = size;
         self.dirty = false;
@@ -1131,8 +1150,8 @@ fn material_details(m: &Model, v: &Value, thumbs: &[Option<Arc<RenderImage>>], d
 fn collect_textures(v: &Value, path: &str, out: &mut Vec<(String, usize)>) {
     if let Some(o) = v.as_object() {
         for (k, child) in o {
-            let p = if path.is_empty() || path == "extensions" { k.clone() } else { format!("{path}.{k}") };
-            if k.ends_with("Texture")
+            let p = if matches!(path, "" | "extensions" | "extras") { k.clone() } else { format!("{path}.{k}") };
+            if (k.ends_with("Texture") || path.ends_with("sensorTextures"))
                 && let Some(i) = child.get("index").and_then(Value::as_u64)
             {
                 out.push((p.clone(), i as usize));
@@ -1230,7 +1249,7 @@ fn link_target(key: &str, path: &[String]) -> Option<Cat> {
         "indices" | "inverseBindMatrices" if !in_draco => Cat::Accessors,
         "input" | "output" => Cat::Accessors,
         "children" | "joints" | "skeleton" | "node" | "nodes" => Cat::Scene,
-        "index" if parent.ends_with("Texture") => Cat::Textures,
+        "index" if parent.ends_with("Texture") || path.iter().rev().nth(1).is_some_and(|p| p == "sensorTextures") => Cat::Textures,
         "sampler" if !path.iter().any(|p| p == "channels") => Cat::Samplers,
         _ => return None,
     })
@@ -1571,6 +1590,83 @@ impl Viewer {
                         }),
                 )
             })
+            .children(self.render_view_picker(cx))
+    }
+
+    /// The view dropdown: lit, each material input, and every sensor texture.
+    fn render_view_picker(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let m = self.model.as_ref()?;
+        let names = &m.sensor_names;
+        let picker = div()
+            .id("view-picker")
+            .occlude()
+            .px_2()
+            .py(px(3.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(if self.view == View::Lit { BORDER } else { LINK }))
+            .bg(rgb(0x2b2d31))
+            .hover(|s| s.bg(rgb(0x363940)))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .child(format!("View: {}  ▾", self.view.name(names)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.view_menu = !this.view_menu;
+                cx.notify();
+            }));
+
+        let menu = self.view_menu.then(|| {
+            let current = self.view;
+            let item = |view: View, i: usize| {
+                div()
+                    .id(("view", i))
+                    .px_3()
+                    .py(px(4.))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .when(view == current, |s| s.bg(rgb(SELECTED)))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(view.name(names).to_string())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_view(view, cx)))
+            };
+            let rule = || div().my_1().h(px(1.)).bg(rgb(BORDER));
+            let mut list = div()
+                .id("view-menu")
+                .occlude()
+                .w(px(200.))
+                .max_h(self.viewport.get().size.height - px(56.))
+                .overflow_y_scroll()
+                .py_1()
+                .rounded(px(6.))
+                .bg(rgb(0x26282c))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .shadow_lg();
+            let mut i = 0;
+            for (g, group) in View::GROUPS.iter().enumerate() {
+                if g > 0 {
+                    list = list.child(rule());
+                }
+                for &view in *group {
+                    list = list.child(item(view, i));
+                    i += 1;
+                }
+            }
+            if !names.is_empty() {
+                list = list
+                    .child(rule())
+                    .child(div().px_3().py(px(2.)).text_color(rgb(DIM)).text_size(px(11.)).child("Sensor textures"));
+                for k in 0..names.len() {
+                    list = list.child(item(View::Sensor(k), i));
+                    i += 1;
+                }
+            }
+            list
+        });
+
+        Some(div().absolute().top_2().right_3().flex().flex_col().items_end().gap_1().child(picker).children(menu).into_any_element())
     }
 
     /// Playback bar: play/pause, animation picker, scrubber, time, speed, bones.

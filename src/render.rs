@@ -19,6 +19,97 @@ const DRAW_STRIDE: u64 = 256;
 const NO_SKIN: u32 = u32::MAX;
 const BONE_COLOR: [f32; 4] = [1.0, 0.62, 0.18, 0.9];
 const JOINT_COLOR: [f32; 4] = [1.0, 0.9, 0.55, 0.95];
+/// Material texture slots: base color, metallic-roughness, normal, occlusion,
+/// emissive, and the sensor texture of the current view.
+const TEX_SLOTS: usize = 6;
+
+/// What the viewport shows: the lit model, or one material input of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum View {
+    #[default]
+    Lit,
+    BaseColor,
+    Alpha,
+    Metallic,
+    Roughness,
+    Occlusion,
+    Emissive,
+    Normal,
+    GeometryNormal,
+    NormalTexture,
+    Tangent,
+    Bitangent,
+    Uv0,
+    Uv1,
+    VertexColor,
+    /// A texture of `extras.sensorTextures`, by index into `Model::sensor_names`.
+    Sensor(usize),
+}
+
+impl View {
+    /// Every view but the sensor textures, in menu groups.
+    pub const GROUPS: [&[View]; 4] = [
+        &[View::Lit],
+        &[View::BaseColor, View::Alpha, View::Metallic, View::Roughness, View::Occlusion, View::Emissive],
+        &[View::Normal, View::GeometryNormal, View::NormalTexture, View::Tangent, View::Bitangent],
+        &[View::Uv0, View::Uv1, View::VertexColor],
+    ];
+
+    /// The name of a view; a sensor texture goes by its name in `sensor_names`.
+    pub fn name(self, sensor_names: &[String]) -> &str {
+        match self {
+            View::Lit => "Lit",
+            View::BaseColor => "Base color",
+            View::Alpha => "Alpha",
+            View::Metallic => "Metallic",
+            View::Roughness => "Roughness",
+            View::Occlusion => "Occlusion",
+            View::Emissive => "Emissive",
+            View::Normal => "Normal",
+            View::GeometryNormal => "Geometry normal",
+            View::NormalTexture => "Normal texture",
+            View::Tangent => "Tangent",
+            View::Bitangent => "Bitangent",
+            View::Uv0 => "UV 0",
+            View::Uv1 => "UV 1",
+            View::VertexColor => "Vertex color",
+            View::Sensor(k) => sensor_names.get(k).map_or("Sensor texture", String::as_str),
+        }
+    }
+
+    /// The view called `name`: a view name in any case, with `-` or `_` for
+    /// spaces ("base-color"), or else a sensor texture name.
+    pub fn parse(name: &str, sensor_names: &[String]) -> Option<View> {
+        let key = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
+        View::GROUPS
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .find(|v| key(v.name(&[])) == key(name))
+            .or_else(|| sensor_names.iter().position(|n| n == name).map(View::Sensor))
+    }
+
+    /// `VIEW_*` in shader.wgsl.
+    fn code(self) -> u32 {
+        match self {
+            View::Lit => 0,
+            View::BaseColor => 1,
+            View::Alpha => 2,
+            View::Metallic => 3,
+            View::Roughness => 4,
+            View::Occlusion => 5,
+            View::Emissive => 6,
+            View::Normal => 7,
+            View::GeometryNormal => 8,
+            View::NormalTexture => 9,
+            View::Tangent => 10,
+            View::Bitangent => 11,
+            View::Uv0 => 12,
+            View::Uv1 => 13,
+            View::VertexColor => 14,
+            View::Sensor(_) => 15,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -30,6 +121,8 @@ struct CameraU {
     params: [f32; 4],
     sky: [f32; 4],
     ground: [f32; 4],
+    /// x: `View::code`.
+    view: [u32; 4],
 }
 
 #[repr(C)]
@@ -40,7 +133,7 @@ struct MaterialU {
     params: [f32; 4],
     alpha: [f32; 4],
     flags: [u32; 4],
-    uvx: [[f32; 4]; 10],
+    uvx: [[f32; 4]; TEX_SLOTS * 2],
 }
 
 #[repr(C)]
@@ -127,9 +220,23 @@ struct Draw {
     info_offset: u32,
 }
 
+/// A material's bind group, plus one per sensor texture it has, which fills
+/// the sensor slot, keyed by index into `Model::sensor_names`.
+struct MaterialGpu {
+    plain: wgpu::BindGroup,
+    sensors: Vec<(usize, wgpu::BindGroup)>,
+}
+
+impl MaterialGpu {
+    fn bind_group(&self, view: View) -> &wgpu::BindGroup {
+        let View::Sensor(k) = view else { return &self.plain };
+        self.sensors.iter().find(|(i, _)| *i == k).map_or(&self.plain, |(_, bg)| bg)
+    }
+}
+
 struct SceneGpu {
     prims: Vec<PrimGpu>,
-    materials: Vec<wgpu::BindGroup>,
+    materials: Vec<MaterialGpu>,
     instances: wgpu::Buffer,
     draws: Vec<Draw>,
     splats: Vec<SplatGpu>,
@@ -151,6 +258,14 @@ struct SceneGpu {
 
 /// The animation and time a pose was evaluated for (`None` = rest pose).
 type PoseKey = (Option<(usize, u32)>, bool);
+
+/// GPU textures and samplers shared by materials during one upload, created on
+/// first use: views by (image, sRGB), samplers by glTF sampler index.
+#[derive(Default)]
+struct TexCaches {
+    textures: HashMap<(usize, bool), Option<wgpu::TextureView>>,
+    samplers: HashMap<Option<usize>, wgpu::Sampler>,
+}
 
 struct Targets {
     width: u32,
@@ -268,7 +383,7 @@ impl Renderer {
             entries: &[uniform_entry(0)],
         });
         let mut entries = vec![uniform_entry(0)];
-        for i in 0..5 {
+        for i in 0..TEX_SLOTS as u32 {
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding: 1 + i * 2,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -652,91 +767,20 @@ impl Renderer {
             })
             .collect();
 
-        // Textures: color slots are sRGB, data slots linear. Created on first use.
-        let mut tex_cache: HashMap<(usize, bool), Option<wgpu::TextureView>> = HashMap::new();
-        let mut samp_cache: HashMap<Option<usize>, wgpu::Sampler> = HashMap::new();
+        let mut caches = TexCaches::default();
         let mut materials = Vec::with_capacity(model.materials.len() + 1);
         let defaults = crate::model::Material::default();
         for m in model.materials.iter().chain(std::iter::once(&defaults)) {
-            let slots = [
-                (m.base_tex, true),
-                (m.mr_tex, false),
-                (m.normal_tex, false),
-                (m.occlusion_tex, false),
-                (m.emissive_tex, true),
-            ];
-            let mut flags = [0u32; 4];
-            let mut uvx = [[0f32; 4]; 10];
-            let mut views = Vec::new();
-            let mut samplers = Vec::new();
-            for (i, (slot, srgb)) in slots.iter().enumerate() {
-                let tf: [[f32; 3]; 2] = slot.map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], |s| s.transform);
-                uvx[i * 2] = [tf[0][0], tf[0][1], tf[0][2], 0.0];
-                uvx[i * 2 + 1] = [tf[1][0], tf[1][1], tf[1][2], 0.0];
-                let resolved = slot.and_then(|s: TexSlot| {
-                    let tex = model.textures.get(s.texture)?;
-                    let img = tex.image?;
-                    let view = tex_cache
-                        .entry((img, *srgb))
-                        .or_insert_with(|| match model.images.get(img) {
-                            Some(Ok(data)) => self.upload_image(data, *srgb),
-                            _ => None,
-                        })
-                        .clone()?;
-                    Some((s, view, tex.sampler))
-                });
-                match resolved {
-                    Some((s, view, sampler)) => {
-                        flags[0] |= 1 << i;
-                        if s.tex_coord == 1 {
-                            flags[1] |= 1 << i;
-                        }
-                        views.push(view);
-                        samplers.push(sampler);
-                    }
-                    None => {
-                        views.push(self.white.clone());
-                        samplers.push(None);
-                    }
-                }
-            }
-            flags[2] = match m.alpha_mode {
-                AlphaMode::Opaque => 0,
-                AlphaMode::Mask => 1,
-                AlphaMode::Blend => 2,
-            };
-            flags[3] = m.unlit as u32;
-            let u = MaterialU {
-                base_color: m.base_color,
-                emissive: [m.emissive[0], m.emissive[1], m.emissive[2], 0.0],
-                params: [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength],
-                alpha: [m.alpha_cutoff, 0.0, 0.0, 0.0],
-                flags,
-                uvx,
-            };
-            let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("material"),
-                contents: bytemuck::bytes_of(&u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            for s in &samplers {
-                samp_cache
-                    .entry(*s)
-                    .or_insert_with(|| make_sampler(&self.device, s.and_then(|i| model.samplers.get(i)).copied()));
-            }
-            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
-            for i in 0..5 {
-                entries.push(wgpu::BindGroupEntry { binding: 1 + i as u32 * 2, resource: wgpu::BindingResource::TextureView(&views[i]) });
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 2 + i as u32 * 2,
-                    resource: wgpu::BindingResource::Sampler(&samp_cache[&samplers[i]]),
-                });
-            }
-            materials.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("material"),
-                layout: &self.material_bgl,
-                entries: &entries,
-            }));
+            let plain = self.material_bind_group(model, m, None, &mut caches);
+            let sensors = m
+                .sensors
+                .iter()
+                .filter_map(|(name, slot)| {
+                    let k = model.sensor_names.iter().position(|n| n == name)?;
+                    Some((k, self.material_bind_group(model, m, Some(*slot), &mut caches)))
+                })
+                .collect();
+            materials.push(MaterialGpu { plain, sensors });
         }
         let default_material = materials.len() - 1;
 
@@ -935,6 +979,93 @@ impl Renderer {
             pose_key: None,
             bones: None,
         });
+    }
+
+    /// A material's uniforms and textures, with `sensor` in the sensor slot.
+    /// Color slots are sRGB, data slots linear.
+    fn material_bind_group(&mut self, model: &Model, m: &crate::model::Material, sensor: Option<TexSlot>, caches: &mut TexCaches) -> wgpu::BindGroup {
+        let slots: [(Option<TexSlot>, bool); TEX_SLOTS] = [
+            (m.base_tex, true),
+            (m.mr_tex, false),
+            (m.normal_tex, false),
+            (m.occlusion_tex, false),
+            (m.emissive_tex, true),
+            (sensor, false),
+        ];
+        let mut flags = [0u32; 4];
+        let mut uvx = [[0f32; 4]; TEX_SLOTS * 2];
+        let mut views = Vec::new();
+        let mut samplers = Vec::new();
+        for (i, (slot, srgb)) in slots.iter().enumerate() {
+            let tf: [[f32; 3]; 2] = slot.map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], |s| s.transform);
+            uvx[i * 2] = [tf[0][0], tf[0][1], tf[0][2], 0.0];
+            uvx[i * 2 + 1] = [tf[1][0], tf[1][1], tf[1][2], 0.0];
+            let resolved = slot.and_then(|s: TexSlot| {
+                let tex = model.textures.get(s.texture)?;
+                let img = tex.image?;
+                let view = caches
+                    .textures
+                    .entry((img, *srgb))
+                    .or_insert_with(|| match model.images.get(img) {
+                        Some(Ok(data)) => self.upload_image(data, *srgb),
+                        _ => None,
+                    })
+                    .clone()?;
+                Some((s, view, tex.sampler))
+            });
+            match resolved {
+                Some((s, view, sampler)) => {
+                    flags[0] |= 1 << i;
+                    if s.tex_coord == 1 {
+                        flags[1] |= 1 << i;
+                    }
+                    views.push(view);
+                    samplers.push(sampler);
+                }
+                None => {
+                    views.push(self.white.clone());
+                    samplers.push(None);
+                }
+            }
+        }
+        flags[2] = match m.alpha_mode {
+            AlphaMode::Opaque => 0,
+            AlphaMode::Mask => 1,
+            AlphaMode::Blend => 2,
+        };
+        flags[3] = m.unlit as u32;
+        let u = MaterialU {
+            base_color: m.base_color,
+            emissive: [m.emissive[0], m.emissive[1], m.emissive[2], 0.0],
+            params: [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength],
+            alpha: [m.alpha_cutoff, 0.0, 0.0, 0.0],
+            flags,
+            uvx,
+        };
+        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        for s in &samplers {
+            caches
+                .samplers
+                .entry(*s)
+                .or_insert_with(|| make_sampler(&self.device, s.and_then(|i| model.samplers.get(i)).copied()));
+        }
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }];
+        for i in 0..TEX_SLOTS {
+            entries.push(wgpu::BindGroupEntry { binding: 1 + i as u32 * 2, resource: wgpu::BindingResource::TextureView(&views[i]) });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 2 + i as u32 * 2,
+                resource: wgpu::BindingResource::Sampler(&caches.samplers[&samplers[i]]),
+            });
+        }
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material"),
+            layout: &self.material_bgl,
+            entries: &entries,
+        })
     }
 
     /// Gives the renderer the uploaded model (after its CPU vertex data was
@@ -1202,7 +1333,7 @@ impl Renderer {
     /// Renders a frame and returns its size (clamped to device limits) and
     /// tightly packed BGRA8 (sRGB) pixels.
     /// `anim` is (animation index, seconds); `None` renders the rest pose.
-    pub fn render(&mut self, cam: &Camera, width: u32, height: u32, anim: Option<(usize, f32)>, skeleton: bool) -> (u32, u32, Vec<u8>) {
+    pub fn render(&mut self, cam: &Camera, width: u32, height: u32, anim: Option<(usize, f32)>, skeleton: bool, view_mode: View) -> (u32, u32, Vec<u8>) {
         self.update_pose(anim, skeleton);
         let max = self.device.limits().max_texture_dimension_2d;
         let (width, height) = (width.clamp(1, max), height.clamp(1, max));
@@ -1227,6 +1358,7 @@ impl Renderer {
             params: [1.0, 0.9, 0.0, 0.0],
             sky: [0.62, 0.68, 0.78, 1.0],
             ground: [0.22, 0.2, 0.19, 1.0],
+            view: [view_mode.code(), 0, 0, 0],
         };
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&cu));
 
@@ -1297,7 +1429,7 @@ impl Renderer {
                         last_key = Some(d.key);
                     }
                     if last_mat != d.material {
-                        pass.set_bind_group(1, &scene.materials[d.material], &[]);
+                        pass.set_bind_group(1, scene.materials[d.material].bind_group(view_mode), &[]);
                         last_mat = d.material;
                     }
                     pass.set_bind_group(2, &scene.anim_bg, &[d.info_offset]);

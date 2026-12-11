@@ -201,6 +201,18 @@ pub struct Material {
     pub normal_tex: Option<TexSlot>,
     pub occlusion_tex: Option<TexSlot>,
     pub emissive_tex: Option<TexSlot>,
+    /// The named textures of `extras.sensorTextures`, in file order.
+    pub sensors: Vec<(String, TexSlot)>,
+}
+
+impl Material {
+    /// Rewrites every texture reference; references `f` maps to `None` are dropped.
+    fn remap_textures(&mut self, f: impl Fn(TexSlot) -> Option<TexSlot>) {
+        for slot in [&mut self.base_tex, &mut self.mr_tex, &mut self.normal_tex, &mut self.occlusion_tex, &mut self.emissive_tex] {
+            *slot = slot.and_then(&f);
+        }
+        self.sensors.retain_mut(|(_, s)| f(*s).map(|new| *s = new).is_some());
+    }
 }
 
 impl Default for Material {
@@ -221,6 +233,7 @@ impl Default for Material {
             normal_tex: None,
             occlusion_tex: None,
             emissive_tex: None,
+            sensors: Vec::new(),
         }
     }
 }
@@ -352,6 +365,8 @@ pub struct Model {
     /// Per `externalAssets` entry, the meshes it places relative to the placing
     /// node; `None` when its file could not be loaded.
     pub external_parts: Vec<Option<Placement>>,
+    /// Every name in the materials' `extras.sensorTextures`, in first-seen order.
+    pub sensor_names: Vec<String>,
     pub min: Vec3,
     pub max: Vec3,
     pub stats: Stats,
@@ -475,6 +490,12 @@ pub fn load(path: &Path, bc7: &(dyn Fn() -> bool + Sync)) -> Result<Model> {
     model.merge_externals(externals.0, &base_dir, bc7);
     model.stats.externals_ms = externals.1 + ms(t);
 
+    for (name, _) in model.materials.iter().flat_map(|m| &m.sensors) {
+        if !model.sensor_names.contains(name) {
+            model.sensor_names.push(name.clone());
+        }
+    }
+
     model.build_instances();
 
     model.stats.total_ms = ms(t0);
@@ -567,6 +588,7 @@ fn read_doc(path: &Path) -> Result<Model> {
         node_parent: Vec::new(),
         mesh_targets: Vec::new(),
         external_parts: Vec::new(),
+        sensor_names: Vec::new(),
         min: Vec3::ZERO,
         max: Vec3::ZERO,
         stats: Stats { read_ms, parse_ms, buffers_ms, ..Default::default() },
@@ -1376,6 +1398,9 @@ fn parse_material(m: &Value) -> Material {
     out.alpha_cutoff = fget(m, "alphaCutoff", 0.5);
     out.double_sided = m.get("doubleSided").and_then(Value::as_bool).unwrap_or(false);
     out.unlit = ext(m, "KHR_materials_unlit").is_some();
+    if let Some(o) = m.pointer("/extras/sensorTextures").and_then(Value::as_object) {
+        out.sensors = o.iter().filter_map(|(name, info)| Some((name.clone(), tex_slot(Some(info))?))).collect();
+    }
     out
 }
 
@@ -1846,9 +1871,7 @@ impl Model {
             t.sampler = t.sampler.filter(|&s| s < nsamp);
         }
         for mat in &mut self.materials {
-            for slot in [&mut mat.base_tex, &mut mat.mr_tex, &mut mat.normal_tex, &mut mat.occlusion_tex, &mut mat.emissive_tex] {
-                *slot = slot.filter(|s| s.texture < ntex);
-            }
+            mat.remap_textures(|s| (s.texture < ntex).then_some(s));
         }
         for p in &mut self.primitives {
             p.material = p.material.filter(|&m| m < nmat);
@@ -1912,9 +1935,7 @@ impl Model {
                 });
             }
             for mut mat in m.materials.drain(..) {
-                for slot in [&mut mat.base_tex, &mut mat.mr_tex, &mut mat.normal_tex, &mut mat.occlusion_tex, &mut mat.emissive_tex] {
-                    *slot = slot.filter(|s| s.texture < ntex).map(|s| TexSlot { texture: s.texture + tex_base, ..s });
-                }
+                mat.remap_textures(|s| (s.texture < ntex).then_some(TexSlot { texture: s.texture + tex_base, ..s }));
                 self.materials.push(mat);
             }
             for mut p in m.primitives.drain(..) {
